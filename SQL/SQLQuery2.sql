@@ -56,3 +56,10 @@ INSERT INTO Subjects (SubjectCode, SubjectName) VALUES
 ('MATH-101', 'Mathematics'),
 ('READ-101', 'Reading'),
 ('WRIT-101', 'Writing');
+
+select * from [dbo].[ExamResults];
+
+select * from [dbo].[Students];
+
+select * from [dbo].[Subjects];
+select * from [dbo].[AI_Analysis];

@@ -1,81 +1,46 @@
-# gemini_advisor.py
+# gemini_advisor.py - UPDATED WITH NEW google-genai SDK (Fixed for Windows)
+import os
 import warnings
+import pandas as pd
+import traceback
+
 warnings.filterwarnings("ignore")
 
 try:
-    import google.generativeai as genai
+    from google import genai
     GEMINI_AVAILABLE = True
 except ImportError:
     GEMINI_AVAILABLE = False
-import os
+
 from dotenv import load_dotenv
-import pandas as pd
 
 load_dotenv()
 
+
 class GeminiAdvisor:
     def __init__(self, api_key=None):
-        # Configure Gemini
+        """Initialize Gemini Advisor with new google-genai SDK"""
         self.api_key = api_key or os.getenv('GEMINI_API_KEY')
-        # Allow configuring the model via env var, default to text-bison (widely supported)
-        self.model_name = os.getenv('GEMINI_MODEL', 'models/text-bison-001')
+        self.model_name = os.getenv('GEMINI_MODEL', 'models/gemini-2.5-flash')
+        self.client = None
+        self.ai_available = False
+        self.last_ai_source = 'local'
 
         if self.api_key and self.api_key != 'your_gemini_api_key_here' and GEMINI_AVAILABLE:
             try:
-                genai.configure(api_key=self.api_key)
-                # Don't assume a specific client object exists across versions; defer to call-time
-                self.model = None
-
-                # Try to discover available models for better compatibility
-                try:
-                    models_resp = genai.list_models()
-                    models_list = []
-                    if isinstance(models_resp, dict):
-                        models_list = models_resp.get('models') or models_resp.get('modelSummaries') or []
-                    else:
-                        models_list = models_resp
-
-                    names = []
-                    for m in models_list:
-                        if isinstance(m, dict):
-                            name = m.get('name') or m.get('model')
-                        else:
-                            name = getattr(m, 'name', None)
-                        if name:
-                            names.append(name)
-
-                    self.available_models = names
-                    # Prefer bison/gemini/text models
-                    preferred = None
-                    for candidate in names:
-                        low = candidate.lower()
-                        if 'bison' in low or 'gemini' in low or 'text' in low:
-                            preferred = candidate
-                            break
-                    if preferred:
-                        self.model_name = preferred
-                    elif names:
-                        self.model_name = names[0]
-
-                    print(f"Discovered {len(names)} models; selected: {self.model_name}")
-                except Exception as e:
-                    # Listing models failed — that's OK, we'll try with configured model_name and handle failures later
-                    print(f"Could not list models: {e}")
-
+                self.client = genai.Client(api_key=self.api_key)
                 self.ai_available = True
-                self.last_ai_source = 'unknown'
-                print(f"Gemini AI configured (model={self.model_name})")
+                self.last_ai_source = 'gemini'
+                print(f"[OK] Gemini AI initialized with model: {self.model_name}")
             except Exception as e:
                 self.ai_available = False
                 self.last_ai_source = 'local'
-                print(f"Gemini configure failed: {e}. Falling back to local AI.")
+                print(f"[ERROR] Error initializing Gemini: {e}")
         else:
-            self.ai_available = False
-            self.last_ai_source = 'local'
-            print("Using local AI (no Gemini key or library)")
-    
+            print("[WARNING] Using local AI (no Gemini API key or library installed)")
+
     def analyze_student(self, student_id, db_connection):
-        """Analyze student performance using Gemini AI - RENAMED METHOD"""
+        """Analyze student performance"""
         try:
             # Fetch student data
             student_query = f"""
@@ -103,7 +68,7 @@ class GeminiAdvisor:
             strong_subjects = df[df['MarksObtained'] >= 80]['SubjectName'].tolist()
             
             # Get AI advice
-            if self.ai_available:
+            if self.ai_available and self.client:
                 # Prepare data for AI
                 analysis_data = {
                     'name': df.iloc[0]['FullName'],
@@ -133,277 +98,174 @@ class GeminiAdvisor:
                 'strong_subjects': strong_subjects,
                 'total_subjects': total_subjects,
                 'ai_advice': advice,
-                'ai_source': getattr(self, 'last_ai_source', 'local'),
+                'ai_source': self.last_ai_source,
                 'performance_category': self.get_performance_category(average_score),
                 'risk_level': self.get_risk_level(average_score),
                 'status': 'success'
             }
             
         except Exception as e:
-            print(f"Error in analyze_student: {str(e)}")
+            print(f"[ERROR] Error in analyze_student: {str(e)}")
             return {"error": f"Analysis failed: {str(e)}", "status": "error"}
-    
+
     def get_gemini_advice(self, student_data, average_score, weak_subjects):
-        """Get advice from Gemini AI (tries multiple client calls for compatibility and will re-discover models if needed)."""
-        prompt = self.create_prompt(student_data, average_score, weak_subjects)
-        errors = []
+        """Get advice from Gemini AI using the new SDK"""
+        try:
+            prompt = self.create_prompt(student_data, average_score, weak_subjects)
+            
+            response = self.client.models.generate_content(
+                model=self.model_name,
+                contents=prompt
+            )
+            
+            advice = response.text
+            self.last_ai_source = 'gemini'
+            print("[OK] Gemini advice generated successfully")
+            return advice
+            
+        except Exception as e:
+            print(f"[ERROR] Gemini API failed: {e}")
+            self.last_ai_source = 'local'
+            return self.get_local_advice(average_score, weak_subjects)
 
-        import subprocess, json, sys
-        import os
-
-        def _try_with_model(model_name):
-            local_errors = []
-            # prefer order and use method-specific timeouts
-            methods = [('generate_text', 8), ('TextGenerationModel', 10), ('GenerativeModel', 12)]
-
-            # ensure unsupported cache exists
-            self.model_unsupported_methods = getattr(self, 'model_unsupported_methods', {})
-            if model_name not in self.model_unsupported_methods:
-                self.model_unsupported_methods[model_name] = set()
-
-            for method, to in methods:
-                # Skip if cached unsupported
-                if method in self.model_unsupported_methods.get(model_name, set()):
-                    msg = f"Skipping {method} for {model_name} (cached unsupported)"
-                    print(msg)
-                    local_errors.append(msg)
-                    continue
-
-                # If model metadata indicates unsupported capability, skip early
-                try:
-                    supported = None
-                    if hasattr(self, 'model_info') and self.model_info:
-                        info = self.model_info.get(model_name)
-                        if info and isinstance(info, dict):
-                            # common keys: 'supportedMethods', 'capabilities', 'methods'
-                            if 'supportedMethods' in info:
-                                supported = info['supportedMethods']
-                            elif 'capabilities' in info:
-                                supported = info['capabilities']
-                            elif 'methods' in info:
-                                supported = info['methods']
-                    if supported is not None:
-                        # simple check: method name substr in any supported entry
-                        if not any(method.split(' ')[0].lower() in str(s).lower() for s in (supported or [])):
-                            msg = f"Skipping {method} for {model_name} (not in model metadata)"
-                            local_errors.append(msg)
-                            print(msg)
-                            # Cache unsupported for this model
-                            self.model_unsupported_methods[model_name].add(method)
-                            continue
-                except Exception as e:
-                    # If metadata parsing fails, just proceed
-                    print(f"Model metadata parse error: {e}")
-
-                try:
-                    print(f"Running helper for method={method} model={model_name} (timeout={to}s)")
-                    runner = os.path.join(os.path.dirname(__file__), 'gemini_child_runner.py')
-                    env = os.environ.copy()
-                    # Ensure child has API key under common env names
-                    if getattr(self, 'api_key', None):
-                        env['GEMINI_API_KEY'] = self.api_key
-                        env['GOOGLE_API_KEY'] = self.api_key
-                    proc = subprocess.run([sys.executable, runner, method, model_name], input=prompt, text=True, capture_output=True, timeout=to, env=env)
-                    out = proc.stdout.strip()
-                    if not out:
-                        msg = f'{method} returned empty output, stderr: {proc.stderr.strip()}'
-                        local_errors.append(msg)
-                        # Cache as unsupported if stderr indicates not available, unsupported, or stuck
-                        stderr_lower = proc.stderr.lower()
-                        if any(k in stderr_lower for k in ['not available', 'not supported', 'keyboardinterrupt', 'timeout', 'deadline', 'connection refused', 'unavailable']):
-                            print(f"Caching unsupported method {method} for model {model_name} due to stderr: {proc.stderr.strip()[:200]}")
-                            self.model_unsupported_methods[model_name].add(method)
-                        continue
-                    try:
-                        obj = json.loads(out)
-                    except Exception as e:
-                        local_errors.append(f'{method} invalid json output: {e}: {out[:200]}')
-                        continue
-                    if obj.get('text'):
-                        print(f"{method} produced text (len={len(obj['text'])})")
-                        return obj['text'], None
-                    else:
-                        err = obj.get('error')
-                        dbg = obj.get('debug')
-                        local_errors.append(f"{method} error: {err}; debug={dbg[:200] if dbg else 'None'}")
-                        # If error indicates not available or method not supported, cache it
-                        if err and ('not available' in err.lower() or 'not supported' in err.lower() or 'no generation method' in err.lower()):
-                            print(f"Caching unsupported method {method} for model {model_name} due to error: {err}")
-                            self.model_unsupported_methods[model_name].add(method)
-                except subprocess.TimeoutExpired:
-                    local_errors.append(f'{method} timed out')
-                    print(f"Method {method} timed out for model {model_name}; caching as unsupported")
-                    self.model_unsupported_methods[model_name].add(method)
-                except Exception as ex:
-                    local_errors.append(f'{method} runner error: {ex}')
-            return None, local_errors
-
-        # First attempt with the selected model_name
-        if GEMINI_AVAILABLE:
-            text, local_errs = _try_with_model(self.model_name)
-            if text:
-                self.last_ai_source = 'gemini'
-                return text
-            errors.extend(local_errs or [])
-
-            # If we see model-not-found or similar, try listing models and pick a supported one
-            retry_needed = any('not found' in (e or '').lower() or '404' in (e or '') or 'is not supported' in (e or '').lower() for e in errors)
-            if retry_needed:
-                try:
-                    models_resp = genai.list_models()
-                    names = []
-                    model_map = {}
-                    if isinstance(models_resp, dict):
-                        models = models_resp.get('models') or models_resp.get('modelSummaries') or []
-                    else:
-                        models = models_resp
-                    for m in models:
-                        if isinstance(m, dict):
-                            name = m.get('name') or m.get('model')
-                            model_map[name] = m
-                        else:
-                            name = getattr(m, 'name', None)
-                            model_map[name] = m
-                        if name:
-                            names.append(name)
-
-                    # store available model metadata
-                    self.available_models = names
-                    self.model_info = model_map
-
-                    print('ListModels returned (sample):', names[:10])
-                    # pick candidate based on name
-                    for candidate in names:
-                        low = candidate.lower()
-                        if 'bison' in low or 'gemini' in low or 'text' in low:
-                            new_model = candidate
-                            break
-                    else:
-                        new_model = names[0] if names else None
-
-                    if new_model and new_model != self.model_name:
-                        print(f"Retrying with discovered model: {new_model}")
-                        self.model_name = new_model
-                        text, local_errs = _try_with_model(self.model_name)
-                        if text:
-                            self.last_ai_source = 'gemini'
-                            return text
-                        errors.extend(local_errs or [])
-                except Exception as e:
-                    errors.append(f'ListModels error: {e}')
-
-        # If all Gemini attempts failed, print errors and fall back
-        print('Gemini attempts failed:', errors)
-        self.last_ai_source = 'local'
-        return self.get_local_advice(average_score, weak_subjects)
-    
     def create_prompt(self, student_data, average_score, weak_subjects):
         """Create prompt for Gemini AI"""
         prompt = f"""
-        You are an expert education advisor. Analyze this student's performance:
+You are an expert education advisor. Analyze this student's performance and provide personalized recommendations.
 
-        STUDENT PROFILE:
-        - Name: {student_data['name']}
-        - Gender: {student_data['gender']}
-        - Parent Education: {student_data['parent_education']}
-        - Test Preparation: {student_data['test_prep']}
+STUDENT PROFILE:
+- Name: {student_data['name']}
+- Gender: {student_data['gender']}
+- Parent Education Level: {student_data['parent_education']}
+- Test Preparation: {student_data['test_prep']}
 
-        PERFORMANCE:
-        - Average Score: {average_score:.1f}%
-        - Total Subjects: {len(student_data['subjects'])}
-        
-        SUBJECT-WISE PERFORMANCE:
-        """
+PERFORMANCE METRICS:
+- Average Score: {average_score:.1f}%
+- Total Subjects: {len(student_data['subjects'])}
+
+SUBJECT-WISE PERFORMANCE:
+"""
         
         for subject in student_data['subjects']:
             prompt += f"- {subject['subject']}: {subject['marks']} marks (Grade: {subject['grade']})\n"
         
         prompt += f"""
-        WEAK SUBJECTS (Below 60%): {', '.join(weak_subjects) if weak_subjects else 'None'}
+WEAK SUBJECTS (Below 60%): {', '.join(weak_subjects) if weak_subjects else 'None'}
 
-        Provide:
-        1. Overall assessment (2-3 sentences)
-        2. 3 specific improvement suggestions
-        3. Study plan for next 30 days
-        4. Recommended learning resources
-        5. Motivational message
+Please provide:
+1. Overall Assessment (2-3 sentences about their current performance)
+2. 3 Specific Improvement Suggestions (actionable steps)
+3. Study Plan for Next 30 Days (week-by-week breakdown)
+4. Recommended Learning Resources (books, platforms, tutoring)
+5. Motivational Message (encouraging words)
 
-        Keep it practical and encouraging.
-        """
+Keep the advice practical, encouraging, and specific to their situation.
+"""
         
         return prompt
-    
+
     def get_local_advice(self, average_score, weak_subjects):
-        """Generate advice locally"""
+        """Generate advice locally (fallback)"""
         if average_score < 40:
             advice = f"""
-            URGENT ACTION REQUIRED
+[URGENT ACTION REQUIRED]
 
-            Overall Performance: {average_score:.1f}%
-            Status: Critical - High Risk of Failure
-            
-            IMMEDIATE ACTIONS:
-            1. Study minimum 3 hours daily
-            2. Focus on basic concepts only
-            3. Seek daily help from teachers
-            4. Involve parents in monitoring
-            
-            PRIORITY SUBJECTS: {', '.join(weak_subjects) if weak_subjects else 'All subjects'}
-            
-            You need consistent effort to improve. Start today!
-            """
+Overall Performance: {average_score:.1f}%
+Status: CRITICAL - High Risk of Failure
+
+IMMEDIATE ACTIONS:
+1. Study minimum 3 hours daily with focus
+2. Start with basic concepts and fundamentals
+3. Seek daily help from teachers/tutors
+4. Involve parents in tracking your progress
+5. Join peer study groups for support
+
+PRIORITY SUBJECTS: {', '.join(weak_subjects) if weak_subjects else 'All subjects'}
+
+[CRITICAL] Your current performance is concerning. You need consistent, focused effort starting TODAY to improve.
+Speak with your teachers, parents, and counselors. Help is available!
+
+Remember: It's never too late to turn things around with dedication!
+"""
         elif average_score < 60:
             advice = f"""
-            NEEDS IMPROVEMENT
+[NEEDS IMPROVEMENT]
 
-            Overall Performance: {average_score:.1f}%
-            Status: Below Average - Needs Attention
-            
-            ACTION PLAN:
-            1. Study 2 hours daily consistently
-            2. Focus on weak subjects first
-            3. Practice past papers weekly
-            4. Join a study group
-            
-            FOCUS AREAS: {', '.join(weak_subjects) if weak_subjects else 'All subjects equally'}
-            
-            Consistent effort will bring positive results.
-            """
+Overall Performance: {average_score:.1f}%
+Status: Below Average - Requires Attention
+
+YOUR ACTION PLAN:
+1. Study 2 hours daily with consistent schedule
+2. Focus on weak subjects first, then strengthen others
+3. Practice past papers and sample questions weekly
+4. Join or form a study group with classmates
+5. Get regular feedback from your teachers
+
+FOCUS AREAS: {', '.join(weak_subjects) if weak_subjects else 'All subjects equally'}
+
+[KEY INSIGHT] You have the potential to do better. With consistent effort over the next
+few weeks, you can improve significantly. Don't give up!
+
+Next Steps:
+- Create a study timetable
+- Identify your learning style (visual, auditory, kinesthetic)
+- Schedule regular revision sessions
+"""
         elif average_score < 80:
             advice = f"""
-            GOOD PERFORMANCE
+[GOOD PERFORMANCE - Keep Improving!]
 
-            Overall Performance: {average_score:.1f}%
-            Status: Good - Keep Improving
-            
-            NEXT GOALS:
-            1. Aim for 80%+ average
-            2. Help classmates who are struggling
-            3. Participate in academic competitions
-            4. Explore advanced topics
-            
-            You are doing well. Maintain consistency!
-            """
+Overall Performance: {average_score:.1f}%
+Status: Good - Moving in the Right Direction
+
+YOUR NEXT GOALS:
+1. Target 80%+ average in next assessment
+2. Help struggling classmates (teaching reinforces learning)
+3. Participate in academic competitions/olympiads
+4. Explore advanced topics beyond curriculum
+5. Develop research and presentation skills
+
+AREAS TO STRENGTHEN: Any subjects below 75%
+
+[OPPORTUNITY] You're doing well! Now is the time to push towards excellence.
+Challenge yourself with harder problems and deeper understanding.
+
+Growth Opportunities:
+- Take on leadership in study groups
+- Explore subject-related projects
+- Prepare for competitive exams
+- Develop expertise in your strong areas
+"""
         else:
             advice = f"""
-            EXCELLENT PERFORMANCE
+[EXCELLENT PERFORMANCE - Outstanding Achievement!]
 
-            Overall Performance: {average_score:.1f}%
-            Status: Excellent - Outstanding Work
-            
-            EXCELLENCE PLAN:
-            1. Become a peer tutor for others
-            2. Work on research projects
-            3. Prepare for national competitions
-            4. Take on leadership roles
-            
-            Your future looks bright. Continue aiming higher!
-            """
+Overall Performance: {average_score:.1f}%
+Status: EXCELLENT - Outstanding Work
+
+YOUR EXCELLENCE PLAN:
+1. Become a peer tutor/mentor for struggling students
+2. Work on independent research or projects
+3. Prepare for national/state competitions
+4. Take on academic leadership roles
+5. Explore interdisciplinary connections
+
+[CONGRATULATIONS] Your dedication shows! You're excelling and setting an example for others.
+
+Your Next Chapter:
+- Consider advanced courses or certifications
+- Develop critical thinking and problem-solving
+- Share your knowledge with others
+- Explore career paths in areas of strength
+- Aim for even higher goals in competitive exams
+
+Keep this momentum going! Your hard work will open doors to excellent opportunities!
+"""
         
         return advice
-    
+
     def get_performance_category(self, average_score):
-        """Categorize performance"""
+        """Categorize performance level"""
         if average_score >= 85:
             return "Outstanding"
         elif average_score >= 75:
@@ -416,9 +278,9 @@ class GeminiAdvisor:
             return "Below Average"
         else:
             return "Critical"
-    
+
     def get_risk_level(self, average_score):
-        """Determine risk level"""
+        """Determine academic risk level"""
         if average_score < 40:
             return "Critical Risk"
         elif average_score < 60:
@@ -427,7 +289,7 @@ class GeminiAdvisor:
             return "Medium Risk"
         else:
             return "Low Risk"
-    
+
     def save_analysis(self, student_id, analysis, db_connection):
         """Save analysis to database"""
         try:
@@ -443,38 +305,22 @@ class GeminiAdvisor:
             table_exists = cursor.fetchone()[0]
             
             if not table_exists:
-                print("AI_Analysis table does not exist. Creating...")
-                # Create with sufficiently large columns for text
+                # Create table
                 create_table = """
                 CREATE TABLE AI_Analysis (
-                    AnalysisID INT IDENTITY(1,1) PRIMARY KEY,
-                    StudentID INT,
-                    AnalysisDate DATETIME DEFAULT GETDATE(),
-                    AverageScore DECIMAL(5,2),
-                    OverallGrade NVARCHAR(200),
-                    WeakSubjects NVARCHAR(500),
-                    AI_Advice NVARCHAR(MAX),
-                    ImprovementTips NVARCHAR(MAX),
+                    AnalysisID INT PRIMARY KEY IDENTITY(1,1),
+                    StudentID INT NOT NULL,
+                    AverageScore FLOAT,
+                    OverallGrade VARCHAR(50),
+                    WeakSubjects VARCHAR(500),
+                    AI_Advice VARCHAR(MAX),
+                    ImprovementTips VARCHAR(MAX),
+                    CreatedDate DATETIME DEFAULT GETDATE(),
                     FOREIGN KEY (StudentID) REFERENCES Students(StudentID)
                 )
                 """
                 cursor.execute(create_table)
                 db_connection.commit()
-                print("AI_Analysis table created successfully.")
-            else:
-                # Ensure OverallGrade column is large enough for the value we will insert
-                try:
-                    cursor.execute("SELECT CHARACTER_MAXIMUM_LENGTH FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='AI_Analysis' AND COLUMN_NAME='OverallGrade'")
-                    col_info = cursor.fetchone()
-                    if col_info and col_info[0] is not None:
-                        maxlen = col_info[0]
-                        needed = max(20, len(analysis['performance_category']))
-                        if maxlen < needed:
-                            print(f"Altering OverallGrade from {maxlen} to {max(200, needed)}")
-                            cursor.execute(f"ALTER TABLE AI_Analysis ALTER COLUMN OverallGrade NVARCHAR(200)")
-                            db_connection.commit()
-                except Exception as e:
-                    print(f"Could not verify/alter OverallGrade column: {e}")
             
             # Insert analysis
             insert_query = """
@@ -484,67 +330,78 @@ class GeminiAdvisor:
             """
             
             weak_subjects_str = ', '.join(analysis['weak_subjects']) if analysis['weak_subjects'] else 'None'
-            improvement_tips = "Focus on weak areas, practice regularly, seek help when needed."
+            improvement_tips = "Focus on weak areas, practice regularly, seek help when needed, stay consistent."
             
             cursor.execute(insert_query, (
                 student_id,
                 analysis['average_score'],
                 analysis['performance_category'],
                 weak_subjects_str,
-                analysis['ai_advice'],
+                analysis['ai_advice'][:3000],  # Limit to 3000 chars for VARCHAR(MAX)
                 improvement_tips
             ))
             
             db_connection.commit()
-            print(f"Analysis saved for student ID: {student_id}")
+            print(f"[OK] Analysis saved for student ID: {student_id}")
             return True
             
         except Exception as e:
-            print(f"Error saving analysis: {str(e)}")
+            print(f"[ERROR] Error saving analysis: {str(e)}")
             return False
-    
+
     def generate_study_plan(self, weak_subjects, available_hours=2):
-        """Generate study plan"""
+        """Generate a 4-week study plan"""
         if not weak_subjects:
-            return "No weak subjects identified. Maintain current study routine."
+            return "No weak subjects identified. Maintain your current study routine and aim for excellence!"
         
         plan = f"""
-        4-WEEK STUDY PLAN FOR WEAK SUBJECTS
-        
-        Weak Subjects: {', '.join(weak_subjects)}
-        Daily Study Time: {available_hours} hours
-        Target: Improve by 20% in next assessment
-        
-        WEEK 1: Foundation Building
-        - Focus on basic concepts of each weak subject
-        - Complete textbook exercises
-        - Daily practice: 30 minutes per subject
-        
-        WEEK 2: Practice & Application
-        - Solve practice problems
-        - Work on past papers
-        - Identify specific problem areas
-        
-        WEEK 3: Revision & Testing
-        - Revise all topics
-        - Take weekly mock tests
-        - Analyze mistakes
-        
-        WEEK 4: Final Preparation
-        - Focus on weak areas
-        - Final revision
-        - Practice under exam conditions
-        
-        DAILY SCHEDULE:
-        - Morning (1 hour): Theory and concepts
-        - Evening (1 hour): Practice problems
-        - Night (30 min): Revision and planning
-        
-        TIPS:
-        1. Take short breaks every 45 minutes
-        2. Maintain a study journal
-        3. Seek help when stuck
-        4. Regular self-assessment
-        """
+[4-WEEK STUDY PLAN FOR IMPROVEMENT]
+
+Weak Subjects: {', '.join(weak_subjects)}
+Daily Study Time: {available_hours} hours
+Target: Improve by 15-20% in next assessment
+
+======================================
+
+WEEK 1: FOUNDATION BUILDING
+- Focus on basic concepts and fundamentals
+- Complete textbook exercises for each subject
+- Daily practice: {available_hours//len(weak_subjects) if weak_subjects else 1} minutes per subject
+- Create concept maps and notes
+
+WEEK 2: PRACTICE & APPLICATION
+- Solve practice problems and worksheets
+- Work through previous year papers
+- Identify specific problem areas
+- Practice with increasing difficulty
+
+WEEK 3: REVISION & TESTING
+- Revise all topics covered
+- Take weekly mock tests
+- Analyze mistakes and learn from them
+- Focus on weaker sub-topics
+
+WEEK 4: FINAL PREPARATION
+- Focus on weakest areas
+- Final comprehensive revision
+- Practice under exam conditions
+- Build confidence
+
+======================================
+
+DAILY SCHEDULE:
+Morning (1 hour):     Theory, concepts, and explanations
+Evening (1 hour):     Practice problems and application
+Night (30 min):       Revision and planning for next day
+
+TIPS FOR SUCCESS:
+* Take 5-minute breaks every 45 minutes
+* Maintain a study journal/progress tracker
+* Ask for help when stuck (don't skip)
+* Self-assess every 3-4 days
+* Stay hydrated and get adequate sleep
+* Use active recall and spaced repetition
+* Study in a quiet, distraction-free environment
+"""
         
         return plan
